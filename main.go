@@ -592,17 +592,26 @@ func scalePoint(p *Point, k float64) {
 	p.Load15 *= k
 }
 
-// downsample 把点数压缩到 max 以内(按桶平均)
-func downsample(pts []Point, max int) []Point {
+// downsample 把点数压缩到 max 以内: 每组最多 size 个相邻点取平均, 时间戳取组内末点.
+// 相邻点间隔超过 gap 秒视为数据缺口(服务停机等), 缺口两侧不合并进同一组. 返回结果和实际组大小
+func downsample(pts []Point, max int, gap int64) ([]Point, int) {
 	if max <= 0 || len(pts) <= max {
-		return pts
+		return pts, 1
 	}
-	size := int(math.Ceil(float64(len(pts)) / float64(max)))
-	out := make([]Point, 0, (len(pts)+size-1)/size)
-	for i := 0; i < len(pts); i += size {
-		j := i + size
-		if j > len(pts) {
-			j = len(pts)
+	for size := int(math.Ceil(float64(len(pts)) / float64(max))); ; size++ {
+		out := groupPoints(pts, size, gap)
+		if len(out) <= max || size >= len(pts) { // 缺口很多时组数可能超出上限, 加大组大小重试
+			return out, size
+		}
+	}
+}
+
+func groupPoints(pts []Point, size int, gap int64) []Point {
+	out := make([]Point, 0, len(pts)/size+1)
+	for i := 0; i < len(pts); {
+		j := i + 1
+		for j < len(pts) && j-i < size && pts[j].TS-pts[j-1].TS <= gap {
+			j++
 		}
 		var p Point
 		for _, q := range pts[i:j] {
@@ -611,6 +620,7 @@ func downsample(pts []Point, max int) []Point {
 		scalePoint(&p, 1.0/float64(j-i))
 		p.TS = pts[j-1].TS
 		out = append(out, p)
+		i = j
 	}
 	return out
 }
@@ -630,10 +640,13 @@ type Monitor struct {
 	minute []Point  // 分钟级历史(磁盘加载+实时追加)
 	latest Sample
 
-	accTS  int64
-	acc    Point
-	accN   int
-	accHas bool
+	accTS    int64
+	accFirst int64 // 当前聚合桶内第一个采样的时间(与已落盘的半桶合并时用于加权)
+	acc      Point
+	accN     int
+	accHas   bool
+
+	baseOK bool // 是否已建立速率类指标的基线(首次采集只建基线, 不入库)
 
 	prevCPUOK  bool
 	prevCPU    cpuT
@@ -647,7 +660,8 @@ type Monitor struct {
 	prevDiskT time.Time
 }
 
-// collect 采集一次并入库
+// collect 采集一次并入库. 首次采集没有前值可比, CPU 使用率与网络/磁盘速率全为 0,
+// 只用来建立基线并提供内存/磁盘空间/负载等即时指标, 不进入历史
 func (m *Monitor) collect() {
 	now := time.Now()
 	s := Sample{Uptime: parseUptime(mustRead("/proc/uptime"))}
@@ -748,6 +762,13 @@ func (m *Monitor) collect() {
 		s.Load1, s.Load5, s.Load15 = l1, l5, l15
 	}
 
+	if !m.baseOK {
+		m.mu.Lock()
+		m.latest = s
+		m.mu.Unlock()
+		m.baseOK = true
+		return
+	}
 	m.store(s)
 }
 
@@ -778,6 +799,7 @@ func (m *Monitor) store(s Sample) {
 		m.acc = s.Point
 		m.accN = 1
 		m.accTS = b
+		m.accFirst = s.TS
 		m.accHas = true
 	} else {
 		addPoint(&m.acc, s.Point)
@@ -790,20 +812,45 @@ func (m *Monitor) finalizeLocked() {
 	p := m.acc
 	scalePoint(&p, 1.0/float64(m.accN))
 	p.TS = m.accTS
-	m.minute = append(m.minute, p)
+	p = m.putPoint(p) // 合并时返回合并后的点, 落盘与内存保持一致
 	m.persistPoint(p)
 
 	maxLen := int(m.keep.Seconds()/m.bucket.Seconds()) + 128
 	if len(m.minute) > maxLen {
-		d := len(m.minute) - maxLen
-		m.minute = m.minute[d:]
-		if len(m.minute) > maxLen+maxLen/8 { // 偶发压缩, 避免底层数组无限增长
-			nm := make([]Point, len(m.minute))
-			copy(nm, m.minute)
-			m.minute = nm
-		}
+		m.minute = m.minute[len(m.minute)-maxLen:]
 	}
 	m.accHas = false
+}
+
+// putPoint 按时间顺序把一条聚合点放入内存历史, 返回最终存入的点. 同一时间戳已有点时按各自覆盖的
+// 时长加权合并, 保证同一分钟只有一个点. 典型场景: 程序在同一分钟内重启, 退出时落盘的半桶覆盖这一
+// 分钟的前段, 本进程的半桶覆盖后段; 或系统时钟回拨导致同一分钟被聚合了两次
+func (m *Monitor) putPoint(p Point) Point {
+	i := sort.Search(len(m.minute), func(i int) bool { return m.minute[i].TS >= p.TS })
+	if i == len(m.minute) || m.minute[i].TS != p.TS {
+		m.minute = append(m.minute, Point{})
+		copy(m.minute[i+1:], m.minute[i:])
+		m.minute[i] = p
+		return p
+	}
+	bsec, isec := m.bucket.Seconds(), m.interval.Seconds()
+	// 每个采样代表其之前一个采集间隔: 当前桶覆盖的时长 = 桶结束 − 首个采样 + 一个采集间隔
+	wNew := float64(m.accTS) + bsec - float64(m.accFirst) + isec
+	if wNew < isec {
+		wNew = isec
+	}
+	if wNew >= bsec {
+		m.minute[i] = p // 当前桶已覆盖整分钟, 直接替换
+		return p
+	}
+	k := wNew / bsec
+	old := m.minute[i]
+	scalePoint(&old, 1-k)
+	scalePoint(&p, k)
+	addPoint(&old, p)
+	old.TS = p.TS
+	m.minute[i] = old
+	return old
 }
 
 // flushPending 退出时把未满一个聚合桶的数据落盘
@@ -830,6 +877,11 @@ func (m *Monitor) persistPoint(p Point) {
 	defer f.Close()
 	if _, err := f.Write(append(b, '\n')); err != nil {
 		log.Printf("写入历史数据失败(%s): %v", name, err)
+		return
+	}
+	// 每分钟一次 fsync, 保证非正常退出(断电/被 kill)时已保存的分钟不丢
+	if err := f.Sync(); err != nil {
+		log.Printf("历史数据落盘失败(%s): %v", name, err)
 	}
 }
 
@@ -839,9 +891,8 @@ func (m *Monitor) cleanupOldFiles() {
 	if err != nil {
 		return
 	}
-	today := time.Now()
-	dayStart := time.Date(today.Year(), today.Month(), today.Day(), 0, 0, 0, 0, time.Local)
-	cut := dayStart.AddDate(0, 0, -int(m.keep.Hours()/24))
+	// 文件按天命名: 这一天的结束时刻也已超出保留期才删除
+	cut := time.Now().Add(-m.keep)
 	for _, e := range entries {
 		name := e.Name()
 		if !strings.HasSuffix(name, ".jsonl") || len(name) < 16 {
@@ -851,7 +902,7 @@ func (m *Monitor) cleanupOldFiles() {
 		if err != nil {
 			continue
 		}
-		if day.Before(cut) {
+		if !day.AddDate(0, 0, 1).After(cut) {
 			if rmErr := os.Remove(filepath.Join(m.dataDir, name)); rmErr == nil {
 				log.Printf("已清理过期数据文件: %s", name)
 			}
@@ -859,9 +910,43 @@ func (m *Monitor) cleanupOldFiles() {
 	}
 }
 
+// repairTail 修复上次异常退出留下的残缺行: 文件末尾不是换行时补一个换行,
+// 否则之后追加的第一条记录会接在残缺行后面, 两条一起解析失败
+func (m *Monitor) repairTail() {
+	entries, err := os.ReadDir(m.dataDir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".jsonl") {
+			continue
+		}
+		f, err := os.OpenFile(filepath.Join(m.dataDir, name), os.O_RDWR, 0o644)
+		if err != nil {
+			continue
+		}
+		st, err := f.Stat()
+		var last [1]byte
+		if err == nil && st.Size() > 0 {
+			if _, rerr := f.ReadAt(last[:], st.Size()-1); rerr == nil && last[0] != '\n' {
+				if _, werr := f.WriteAt([]byte{'\n'}, st.Size()); werr != nil {
+					log.Printf("修复数据文件失败(%s): %v", name, werr)
+				} else if serr := f.Sync(); serr != nil {
+					log.Printf("修复数据文件失败(%s): %v", name, serr)
+				} else {
+					log.Printf("已修复数据文件末尾的残缺行: %s", name)
+				}
+			}
+		}
+		f.Close()
+	}
+}
+
 // loadHistory 启动时加载保留期内的历史数据
 func (m *Monitor) loadHistory() {
 	m.cleanupOldFiles()
+	m.repairTail()
 	cutoff := time.Now().Add(-m.keep).Unix()
 	maxTS := time.Now().Unix() + 300
 	entries, err := os.ReadDir(m.dataDir)
@@ -892,10 +977,12 @@ func (m *Monitor) loadHistory() {
 		}
 	}
 	sort.Slice(m.minute, func(i, j int) bool { return m.minute[i].TS < m.minute[j].TS })
-	if len(m.minute) > 1 { // 去重
+	if len(m.minute) > 1 { // 去重: 同一时间戳有多条(半桶合并后会再追加一条)时, 以后写入的为准
 		out := m.minute[:1]
 		for _, p := range m.minute[1:] {
-			if p.TS != out[len(out)-1].TS {
+			if p.TS == out[len(out)-1].TS {
+				out[len(out)-1] = p
+			} else {
 				out = append(out, p)
 			}
 		}
@@ -1023,19 +1110,26 @@ func (m *Monitor) handleHistory(w http.ResponseWriter, r *http.Request) {
 
 	m.mu.RLock()
 	var pts []Point
-	rawUsed := false
+	rawUsed, hasMinute := false, false
 	rawWin := int64(rawWindow.Seconds())
-	// 查询窗口较新且较短时, 直接用内存里的细粒度原始采样
-	if end-start <= rawWin && end > now-rawWin {
-		need := (end - start) / max(int64(m.interval.Seconds()), 1)
-		var rp []Point
-		for i := range m.raw {
-			if m.raw[i].TS >= start && m.raw[i].TS <= end {
-				rp = append(rp, m.raw[i].Point)
+	// 查询窗口较短且较新时用内存里的细粒度原始采样; 程序重启之前、原始采样没覆盖到的窗口前段
+	// 用分钟级历史补齐(只取时间戳早于首个原始采样的点, 两种粒度互不重叠)
+	if end-start <= rawWin && end > now-rawWin && len(m.raw) > 0 {
+		rawStart := m.raw[0].TS
+		for i := range m.minute {
+			if ts := m.minute[i].TS; ts >= start && ts <= end && ts < rawStart {
+				pts = append(pts, m.minute[i])
+				hasMinute = true
 			}
 		}
-		if len(rp) >= 20 && (need <= 0 || int64(len(rp)) >= need/2) {
-			pts, rawUsed = rp, true
+		for i := range m.raw {
+			if ts := m.raw[i].TS; ts >= start && ts <= end {
+				pts = append(pts, m.raw[i].Point)
+				rawUsed = true
+			}
+		}
+		if !rawUsed {
+			pts, hasMinute = nil, false // 窗口内没有原始采样, 整个窗口都用分钟级数据
 		}
 	}
 	if !rawUsed {
@@ -1045,13 +1139,18 @@ func (m *Monitor) handleHistory(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	// 返回给前端的点间隔(前端据此判断数据缺口): 降采样之后相邻点的间隔是 bucket 的整数倍,
+	// 必须如实返回, 否则前端会把每个点都当成缺口
 	bucketSecs := int(m.bucket.Seconds())
-	if rawUsed {
-		bucketSecs = int(m.interval.Seconds())
+	if rawUsed && !hasMinute {
+		bucketSecs = int(math.Ceil(m.interval.Seconds()))
 	}
 	m.mu.RUnlock()
 
-	pts = downsample(pts, maxPts)
+	pts, size := downsample(pts, maxPts, int64(3*bucketSecs))
+	if size > 1 {
+		bucketSecs *= size
+	}
 	if pts == nil {
 		pts = []Point{}
 	}
@@ -1231,10 +1330,12 @@ function fmtDur(s){
   var d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);
   return (d?d+' 天 ':'')+(d||h?h+' 小时 ':'')+m+' 分钟';
 }
-function fmtT(ms,spanSec){
+// 时间标签: 跨度超过 6 小时带日期(否则 24 小时图的首尾刻度看起来一样); sec 为 true 时带秒
+function fmtT(ms,spanSec,sec){
   var d=new Date(ms);
-  if(spanSec>172800)return pad2(d.getMonth()+1)+'-'+pad2(d.getDate())+' '+pad2(d.getHours())+':'+pad2(d.getMinutes());
-  return pad2(d.getHours())+':'+pad2(d.getMinutes());
+  var hm=pad2(d.getHours())+':'+pad2(d.getMinutes())+(sec?':'+pad2(d.getSeconds()):'');
+  if(spanSec>21600)return pad2(d.getMonth()+1)+'-'+pad2(d.getDate())+' '+hm;
+  return hm;
 }
 function niceMax(v){
   if(!isFinite(v)||v<=0)return 1;
@@ -1279,26 +1380,43 @@ Chart.prototype.bounds=function(){
   for(i=0;i<this.series.length;i++){var pts=this.series[i].pts;
     for(j=0;j<pts.length;j++){var p=pts[j];
       if(p[0]<x0)x0=p[0];if(p[0]>x1)x1=p[0];if(p[1]>y1)y1=p[1];}}
-  if(x0===Infinity){x1=Date.now();x0=x1-3600000;}
+  // 指定了横轴范围(历史图固定为所选时间范围)则采用, 否则跟随数据范围
+  if(this.o.xMin!=null&&this.o.xMax>this.o.xMin){x0=this.o.xMin;x1=this.o.xMax;}
+  else if(x0===Infinity){x1=Date.now();x0=x1-3600000;}
   if(x1<=x0)x1=x0+60000;
   this.x0=x0;this.x1=x1;
   this.y1=this.o.yMax?this.o.yMax:niceMax(y1);
   this.y0=0;
 };
-Chart.prototype.X=function(ts){return this.L+(ts-this.x0)/(this.x1-this.x0)*this.pw;};
+Chart.prototype.X=function(ts){
+  var x=this.L+(ts-this.x0)/(this.x1-this.x0)*this.pw;
+  if(x<this.L)x=this.L;if(x>this.L+this.pw)x=this.L+this.pw;
+  return x;
+};
 Chart.prototype.Y=function(v){
   var y=this.T+this.ph-(v-this.y0)/(this.y1-this.y0)*this.ph;
   if(y<this.T)y=this.T;if(y>this.T+this.ph)y=this.T+this.ph;
   return y;
 };
-Chart.prototype.path=function(pts){
+// 绘制 pts[a,b) 这一段连续数据的折线路径(不描边)
+Chart.prototype.path=function(pts,a,b){
   var c=this.ctx;c.beginPath();
-  for(var k=0;k<pts.length;k++){
+  for(var k=a;k<b;k++){
     var x=this.X(pts[k][0]),y=this.Y(pts[k][1]);
-    if(k>0&&pts[k][0]-pts[k-1][0]>this.o.maxGap)c.moveTo(x,y);
-    else if(k===0)c.moveTo(x,y);
-    else c.lineTo(x,y);
+    if(k===a)c.moveTo(x,y);else c.lineTo(x,y);
   }
+};
+// 填充并描边 pts[a,b) 这一段; 只有一个点时画一个圆点
+Chart.prototype.drawRun=function(se,pts,a,b){
+  var c=this.ctx;
+  if(b-a>1&&this.o.fill!==false){
+    this.path(pts,a,b);
+    c.lineTo(this.X(pts[b-1][0]),this.T+this.ph);
+    c.lineTo(this.X(pts[a][0]),this.T+this.ph);
+    c.closePath();c.fillStyle=rgba(se.color,0.10);c.fill();
+  }
+  if(b-a>1){this.path(pts,a,b);c.strokeStyle=se.color;c.lineWidth=this.o.mini?1.2:1.8;c.lineJoin='round';c.stroke();}
+  else{c.beginPath();c.arc(this.X(pts[a][0]),this.Y(pts[a][1]),2.5,0,6.3);c.fillStyle=se.color;c.fill();}
 };
 Chart.prototype.setData=function(series){this.series=series||[];this.draw();this.renderLegend();};
 Chart.prototype.renderLegend=function(){
@@ -1322,10 +1440,12 @@ Chart.prototype.draw=function(){
   }
   if(!this.o.mini){
     c.textAlign='center';
-    var span=(this.x1-this.x0)/1000;
-    for(var i2=0;i2<=4;i2++){
-      var ts=this.x0+(this.x1-this.x0)*i2/4,x=this.X(ts);
-      c.fillText(fmtT(ts,span),Math.max(this.L+18,Math.min(this.w-20,x)),this.h-9);
+    // 刻度个数随宽度变化, 避免窄屏下标签重叠
+    var span=(this.x1-this.x0)/1000,half=span>21600?34:16;
+    var ticks=Math.max(2,Math.min(5,Math.floor(this.pw/(half*2+16))));
+    for(var i2=0;i2<ticks;i2++){
+      var ts=this.x0+(this.x1-this.x0)*i2/(ticks-1),x=this.X(ts);
+      c.fillText(fmtT(ts,span),Math.max(this.L+half,Math.min(this.w-half,x)),this.h-9);
     }
   }
   if(this.totalPts()===0){
@@ -1335,18 +1455,11 @@ Chart.prototype.draw=function(){
   }
   for(var s=0;s<this.series.length;s++){
     var se=this.series[s],pts=se.pts;
-    if(!pts.length)continue;
-    if(this.o.fill!==false&&pts.length>1){
-      this.path(pts);
-      c.lineTo(this.X(pts[pts.length-1][0]),this.T+this.ph);
-      c.lineTo(this.X(pts[0][0]),this.T+this.ph);
-      c.closePath();c.fillStyle=rgba(se.color,0.10);c.fill();
-    }
-    this.path(pts);
-    c.strokeStyle=se.color;c.lineWidth=this.o.mini?1.2:1.8;c.lineJoin='round';c.stroke();
-    if(pts.length===1){
-      var x1=this.X(pts[0][0]),y1=this.Y(pts[0][1]);
-      c.beginPath();c.arc(x1,y1,2.5,0,6.3);c.fillStyle=se.color;c.fill();
+    // 相邻两点间隔超过 maxGap 视为数据缺口(服务停机等): 在缺口处断开,
+    // 每一段连续数据各自填充和描边
+    for(var a=0,b;a<pts.length;a=b){
+      for(b=a+1;b<pts.length&&pts[b][0]-pts[b-1][0]<=this.o.maxGap;b++);
+      this.drawRun(se,pts,a,b);
     }
   }
   if(this.hover!==null){
@@ -1372,7 +1485,7 @@ Chart.prototype.onmove=function(e){
     }
   }
   this.hover=this.X(snap);this.draw();
-  showTT('<div class="ttt">'+fmtT(snap,span)+'</div>'+rows,e.clientX,e.clientY);
+  showTT('<div class="ttt">'+fmtT(snap,span,true)+'</div>'+rows,e.clientX,e.clientY);
 };
 
 function initCharts(){
@@ -1516,21 +1629,19 @@ function refreshHist(){
   var range=state.range;
   api('/api/history?range='+range+'&max=900').then(function(d){
     var pts=d.points||[];
-    var gap=(d.bucket||60)*3000;
+    var gap=(d.bucket||60)*3000; // 相邻两点间隔超过 3 个采样间隔视为数据缺口(服务停机等), 折线在此断开
+    // 横轴固定为所选时间范围(以服务端时间为准): 数据不足的部分留白, 不把现有数据拉伸到整个宽度
+    var x1=(d.now||Math.floor(Date.now()/1000))*1000,x0=x1-range*1000;
     var mk=function(key){return pts.map(function(p){return [p.ts*1000,p[key]];});};
     var mkd=function(key){return pts.map(function(p){var dt=p.dt||0;return [p.ts*1000,dt>0?p[key]/dt*100:0];});};
-    charts.cpu.o.maxGap=gap;
-    charts.cpu.setData([{name:'CPU 使用率',color:'#38bdf8',pts:mk('cpu')}]);
+    var set=function(ch,series){ch.o.maxGap=gap;ch.o.xMin=x0;ch.o.xMax=x1;ch.setData(series);};
+    set(charts.cpu,[{name:'CPU 使用率',color:'#38bdf8',pts:mk('cpu')}]);
     var mems=[{name:'内存已用',color:'#a78bfa',pts:mk('mu')}];
     if(pts.length&&pts[pts.length-1].st>0)mems.push({name:'Swap 已用',color:'#f472b6',pts:mk('su')});
-    charts.mem.o.maxGap=gap;
-    charts.mem.setData(mems);
-    charts.net.o.maxGap=gap;
-    charts.net.setData([{name:'下载',color:'#34d399',pts:mk('rx')},{name:'上传',color:'#fbbf24',pts:mk('tx')}]);
-    charts.io.o.maxGap=gap;
-    charts.io.setData([{name:'磁盘读取',color:'#60a5fa',pts:mk('dr')},{name:'磁盘写入',color:'#fb923c',pts:mk('dw')}]);
-    charts.dsk.o.maxGap=gap;
-    charts.dsk.setData([{name:'根分区使用率',color:'#f87171',pts:mkd('du')}]);
+    set(charts.mem,mems);
+    set(charts.net,[{name:'下载',color:'#34d399',pts:mk('rx')},{name:'上传',color:'#fbbf24',pts:mk('tx')}]);
+    set(charts.io,[{name:'磁盘读取',color:'#60a5fa',pts:mk('dr')},{name:'磁盘写入',color:'#fb923c',pts:mk('dw')}]);
+    set(charts.dsk,[{name:'根分区使用率',color:'#f87171',pts:mkd('du')}]);
     $('updated').textContent=pts.length
       ?('共 '+pts.length+' 个数据点 · 更新于 '+new Date().toLocaleTimeString('zh-CN',{hour12:false}))
       :'暂无历史数据';
@@ -1610,7 +1721,7 @@ func main() {
 		m.rawCap = 240
 	}
 	m.loadHistory()
-	m.collect() // 先采一次建立基线, 首个周期内速率类指标为 0
+	m.collect() // 先采一次建立基线(不入库), 之后每个周期的采样才有速率可算
 
 	guard := makeGuard(user, pass)
 	mux := http.NewServeMux()
@@ -1627,12 +1738,20 @@ func main() {
 		IdleTimeout:       120 * time.Second,
 	}
 
-	// 采集循环
+	// 采集循环; stopCollect 关闭后, 等当前这次采集结束即退出
+	stopCollect := make(chan struct{})
+	collected := make(chan struct{})
 	go func() {
+		defer close(collected)
 		tk := time.NewTicker(interval)
 		defer tk.Stop()
-		for range tk.C {
-			m.collect()
+		for {
+			select {
+			case <-tk.C:
+				m.collect()
+			case <-stopCollect:
+				return
+			}
 		}
 	}()
 
@@ -1645,12 +1764,17 @@ func main() {
 		}
 	}()
 
-	// 优雅退出: 先停 HTTP, 再把未满一个聚合桶的数据落盘
+	// 优雅退出: 先停采集(避免与保存并发), 再停 HTTP, 最后把未满一个聚合桶的数据落盘.
+	// main 要等 shutdownDone: Shutdown 一返回 ListenAndServe 就会结束, 必须等保存完成进程才能退出
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
 		sig := make(chan os.Signal, 1)
-		signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+		signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 		s := <-sig
 		log.Printf("收到 %v 信号, 正在保存数据并退出...", s)
+		close(stopCollect)
+		<-collected
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(ctx)
@@ -1663,8 +1787,11 @@ func main() {
 	}
 	log.Printf("gotop %s 已启动: http://%s  (数据目录: %s, 采集间隔: %s, 历史保留: %s)",
 		version, showAddr, dataDir, interval, keep)
-	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		log.Fatalf("HTTP 服务异常退出: %v", err)
-	}
+	go func() {
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("HTTP 服务异常退出: %v", err)
+		}
+	}()
+	<-shutdownDone
 	log.Println("gotop 已退出")
 }
