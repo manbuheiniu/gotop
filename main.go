@@ -33,10 +33,11 @@ import (
 	"time"
 )
 
-const (
-	version   = "1.0.0"
-	rawWindow = 2 * time.Hour // 原始细粒度采样在内存中保留的时长
-)
+const rawWindow = 2 * time.Hour // 原始细粒度采样在内存中保留的时长
+
+// version 版本号: 发布时由构建流程注入(go build -ldflags "-X main.version=1.0.1"),
+// 见 .github/workflows/release.yml; 不注入时(本地直接编译)为 dev
+var version = "dev"
 
 // ---------- 数据模型 ----------
 
@@ -1307,7 +1308,7 @@ footer{max-width:1280px;margin:8px auto 0;color:#475569;font-size:12px;text-alig
     <div class="chartcard"><div class="ch-h"><h4>根分区使用率 (%)</h4><span id="lg-dsk" class="lgs"></span></div><canvas id="ch-dsk" class="chart"></canvas></div>
   </section>
 </main>
-<footer>gotop v1.0.0 &middot; 数据存储于本地磁盘, 重启不丢失</footer>
+<footer id="ver">gotop &middot; 数据存储于本地磁盘, 重启不丢失</footer>
 <div id="tt"></div>
 <script>
 function $(id){return document.getElementById(id);}
@@ -1654,6 +1655,7 @@ function loadHost(){
     $('hostinfo').textContent=h.hostname+' · '+h.os+' · '+h.kernel+' ('+h.arch+') · '+cores;
     document.title=h.hostname+' · gotop 监控';
     $('conf').textContent='采集间隔 '+h.interval+' 秒 · 数据保留 '+h.keep_hours+' 小时';
+    $('ver').textContent='gotop v'+h.version+' · 数据存储于本地磁盘, 重启不丢失';
     $('hw').innerHTML=hwRows(h);
   }).catch(function(){
     $('hostinfo').textContent='主机信息加载失败';

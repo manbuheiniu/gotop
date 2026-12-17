@@ -1,0 +1,56 @@
+# 推送 v* 标签(或手动指定已有标签)时, 编译 linux/amd64 版本并发布到 Releases
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 要发布的版本标签(须已存在, 如 v1.0.1)
+        required: true
+
+permissions:
+  contents: write # 创建 Release 并上传文件
+
+defaults:
+  run:
+    shell: bash # -eo pipefail: 管道中任一命令失败即终止
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "1.27"
+
+      - name: 编译
+        run: |
+          VERSION="${TAG#v}"
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
+            -ldflags "-s -w -X main.version=${VERSION}" -o dist/gotop .
+          ./dist/gotop -version | grep -qx "gotop ${VERSION}" # 版本号注入失败则终止
+
+      - name: 打包
+        run: |
+          VERSION="${TAG#v}"
+          NAME="gotop_${VERSION}_linux_amd64"
+          mkdir -p "stage/${NAME}"
+          cp dist/gotop README.md LICENSE "stage/${NAME}/"
+          tar -C stage -czf "dist/${NAME}.tar.gz" "$NAME"
+          (cd dist && sha256sum ./*.tar.gz > sha256sums.txt)
+
+      - name: 发布到 Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -- "$TAG" --title "$TAG" --generate-notes
+          case "$TAG" in *-*) set -- "$@" --prerelease ;; esac # v1.1.0-rc1 这类标记为预发布
+          gh release create "$@" dist/*.tar.gz dist/sha256sums.txt

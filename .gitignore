@@ -1,3 +1,4 @@
 gotop
 gotop-data/
 *.jsonl
+dist/

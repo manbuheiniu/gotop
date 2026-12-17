@@ -4,11 +4,26 @@
 
 ## 快速开始
 
-```bash
-# 编译(无需 go.mod / 任何依赖)
-go build -o gotop main.go
+**方式一：下载预编译版本**（Linux x86_64，静态链接，无任何运行时依赖）
 
-# 运行
+从 [Releases](https://github.com/manbuheiniu/gotop/releases/latest) 下载 `gotop_<版本>_linux_amd64.tar.gz`，把同一 Release 里的 `sha256sums.txt` 放在同一目录：
+
+```bash
+sha256sum -c sha256sums.txt          # 校验完整性
+tar -xzf gotop_<版本>_linux_amd64.tar.gz
+./gotop_<版本>_linux_amd64/gotop -version
+```
+
+**方式二：自行编译**（仅用标准库，无第三方依赖，需要 Go 1.22+）
+
+```bash
+go build -o gotop main.go
+# 带版本号: go build -ldflags "-X main.version=1.0.1" -o gotop main.go (不注入时 -version 显示 dev)
+```
+
+**运行**
+
+```bash
 ./gotop
 # 浏览器访问 http://127.0.0.1:8080
 ```
@@ -56,6 +71,17 @@ WantedBy=multi-user.target
 ```
 
 `sudo systemctl enable --now gotop` 即可。
+
+## 发布新版本（维护者）
+
+版本号以 Git 标签为准。推送 `v` 开头的标签后，GitHub Actions 会自动编译 linux/amd64 版本、打包并发布到 [Releases](https://github.com/manbuheiniu/gotop/releases)：
+
+```bash
+git tag v1.0.1
+git push origin v1.0.1
+```
+
+也可以在 Actions → Release → Run workflow 里填一个已存在的标签手动重跑。标签名带 `-`（如 `v1.1.0-rc1`）时会标记为预发布。工作流定义见 [`.github/workflows/release.yml`](.github/workflows/release.yml)。
 
 ## 数据与指标口径
 
